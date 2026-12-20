@@ -121,7 +121,74 @@ class Y86Simulator:
         self.ifun = byte0 & 0x0F
         
         # TODO: 请在此处实现取指阶段的完整逻辑
-        pass
+        # 操作码和功能码必须组成一条合法指令。把每个操作码允许的
+        # 功能码列出来，既校验非法操作码，也校验非法的功能码。
+        valid_ifuns = {
+            I_HALT: {0},
+            I_NOP: {0},
+            I_RRMOVQ: {0, 1, 2, 3, 4, 5, 6},   # rrmovq 与六种 cmovXX
+            I_IRMOVQ: {0},
+            I_RMMOVQ: {0},
+            I_MRMOVQ: {0},
+            I_ALU: {0, 1, 2, 3},               # addq, subq, andq, xorq
+            I_JMP: {0, 1, 2, 3, 4, 5, 6},      # jmp 与六种 jXX
+            I_CALL: {0},
+            I_RET: {0},
+            I_PUSHQ: {0},
+            I_POPQ: {0},
+        }
+        if self.ifun not in valid_ifuns.get(self.icode, ()):
+            self.STAT = INS
+            return
+
+        # halt 自己就是导致机器停机的指令，不需要再取后续字段。
+        if self.icode == I_HALT:
+            self.STAT = HLT
+            return
+
+        # 带寄存器字节的指令以及带 8 字节常数的指令。
+        need_regs = self.icode in {
+            I_RRMOVQ, I_IRMOVQ, I_RMMOVQ, I_MRMOVQ,
+            I_ALU, I_PUSHQ, I_POPQ,
+        }
+        need_valC = self.icode in {
+            I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_JMP, I_CALL,
+        }
+
+        # 先把本轮字段清成默认值，避免读到上一条指令残留的字段。
+        self.rA = RNONE
+        self.rB = RNONE
+        self.valC = 0
+        cursor = self.PC + 1
+
+        if need_regs:
+            reg_byte = self.read_mem(cursor, 1)
+            if self.STAT != AOK:
+                return
+            self.rA = (reg_byte >> 4) & 0x0F
+            self.rB = reg_byte & 0x0F
+            cursor += 1
+
+            # 普通双寄存器指令不能使用 0xF；只用一个寄存器的指令，
+            # 另一个字段必须按规范编码为 0xF。
+            if self.icode in {I_RRMOVQ, I_RMMOVQ, I_MRMOVQ, I_ALU}:
+                regs_valid = self.rA != RNONE and self.rB != RNONE
+            elif self.icode == I_IRMOVQ:
+                regs_valid = self.rA == RNONE and self.rB != RNONE
+            else:  # pushq / popq: rA 是操作数，rB 未使用，必须为 RNONE
+                regs_valid = self.rA != RNONE and self.rB == RNONE
+            if not regs_valid:
+                self.STAT = INS
+                return
+
+        if need_valC:
+            self.valC = self.read_mem(cursor, 8)
+            if self.STAT != AOK:
+                return
+            cursor += 8
+
+        # 顺序执行时的下一条指令地址。跳转、调用等是否采用它由 update_pc 决定。
+        self.valP = cursor
 
     def decode(self):
         """
@@ -136,7 +203,21 @@ class Y86Simulator:
         srcB = RNONE
         
         # TODO: 请在此处实现译码阶段的完整逻辑，正确设置 srcA 和 srcB，并读取赋值给 valA 和 valB
-        pass
+        # rA 是显式给出的源；popq 和 ret 要读的旧栈顶地址来自 %rsp。
+        if self.icode in {I_RRMOVQ, I_RMMOVQ, I_ALU, I_PUSHQ}:
+            srcA = self.rA
+        elif self.icode in {I_POPQ, I_RET}:
+            srcA = RSP
+
+        # rmmovq、mrmovq 和 OPq 用 rB 作基址/第二操作数；
+        # 所有使用栈的指令都隐式把当前 %rsp 放进 valB。
+        if self.icode in {I_RMMOVQ, I_MRMOVQ, I_ALU}:
+            srcB = self.rB
+        elif self.icode in {I_PUSHQ, I_POPQ, I_CALL, I_RET}:
+            srcB = RSP
+
+        self.valA = self.REG[srcA] if srcA != RNONE else 0
+        self.valB = self.REG[srcB] if srcB != RNONE else 0
 
     def execute(self):
         """
@@ -162,7 +243,56 @@ class Y86Simulator:
         aluB = 0
         
         # TODO: 请在此处实现执行阶段的完整逻辑，包含 ALU 运算、条件码更新和分支跳转判定
-        pass
+        # 先按指令选择 ALU 的两个输入。栈操作在这里统一算出新的 %rsp：
+        # pushq/call 减 8，popq/ret 加 8。
+        if self.icode in {I_RRMOVQ, I_ALU}:
+            aluA = self.valA
+        elif self.icode in {I_IRMOVQ, I_RMMOVQ, I_MRMOVQ}:
+            aluA = self.valC
+        elif self.icode in {I_CALL, I_PUSHQ}:
+            aluA = -8
+        elif self.icode in {I_RET, I_POPQ}:
+            aluA = 8
+
+        if self.icode in {
+            I_RMMOVQ, I_MRMOVQ, I_ALU, I_CALL, I_PUSHQ, I_RET, I_POPQ,
+        }:
+            aluB = self.valB
+
+        if self.icode == I_ALU:
+            # AT&T 顺序：subq %rA, %rB 的结果是 valB - valA。
+            if self.ifun == 0:
+                result = aluB + aluA
+            elif self.ifun == 1:
+                result = aluB - aluA
+            elif self.ifun == 2:
+                result = aluB & aluA
+            else:  # ifun == 3：xorq
+                result = aluB ^ aluA
+            self.valE = self.uint64(result)
+
+            # 逻辑运算把 OF 清零；加减法按有符号数判断溢出。
+            # SF 始终取 64 位结果最高位，ZF 始终看整个 64 位结果。
+            self.CC["ZF"] = int(self.valE == 0)
+            self.CC["SF"] = (self.valE >> 63) & 1
+            signed_a = self.to_signed64(self.valA)
+            signed_b = self.to_signed64(self.valB)
+            signed_e = self.to_signed64(self.valE)
+            if self.ifun == 0:       # addq
+                overflow = ((signed_a < 0) == (signed_b < 0)
+                            and (signed_e < 0) != (signed_b < 0))
+            elif self.ifun == 1:     # subq
+                overflow = ((signed_a < 0) != (signed_b < 0)
+                            and (signed_e < 0) != (signed_b < 0))
+            else:
+                overflow = False
+            self.CC["OF"] = int(overflow)
+        else:
+            self.valE = self.uint64(aluB + aluA)
+
+        # rrmovq 可看作“条件恒成立的条件传送”，与 jXX 共用条件判断。
+        if self.icode in {I_RRMOVQ, I_JMP}:
+            self.Cnd = bool(self.check_cond(self.ifun))
 
     def memory_stage(self):
         """
@@ -178,7 +308,16 @@ class Y86Simulator:
         self.valM = 0
         
         # TODO: 请在此处实现访存阶段的完整读写逻辑
-        pass
+        if self.icode in {I_RMMOVQ, I_PUSHQ, I_CALL}:
+            # pushq 写入的是 valA（因此 pushq %rsp 写入旧栈指针）；
+            # call 写入的是返回地址 valP；两者地址均为 valE（新 %rsp）。
+            value = self.valP if self.icode == I_CALL else self.valA
+            self.write_mem(self.valE, 8, value)
+        elif self.icode in {I_MRMOVQ, I_POPQ, I_RET}:
+            # mrmovq 使用 ALU 算出的有效地址；popq/ret 必须读旧栈顶，
+            # 即 valA（旧 %rsp），而不是已经加 8 的 valE。
+            addr = self.valE if self.icode == I_MRMOVQ else self.valA
+            self.valM = self.read_mem(addr, 8)
 
     def write_back(self):
         """
@@ -195,7 +334,25 @@ class Y86Simulator:
         dstM = RNONE
         
         # TODO: 请在此处实现寄存器写回的完整逻辑
-        pass
+        # 计算两个写端口的目标寄存器。
+        if self.icode in {I_RRMOVQ, I_IRMOVQ, I_ALU}:
+            dstE = self.rB
+        elif self.icode in {I_PUSHQ, I_POPQ, I_CALL, I_RET}:
+            dstE = RSP
+
+        if self.icode in {I_MRMOVQ, I_POPQ}:
+            dstM = self.rA
+
+        # cmovXX 条件不成立时不写 valE；rrmovq 的条件恒成立。
+        if self.icode == I_RRMOVQ and not self.Cnd:
+            dstE = RNONE
+
+        # 先写 E 端口，再写 M 端口。这样 popq %rsp 时 valM 会最后
+        # 覆盖 valE，符合“弹出的值覆盖递增后的栈指针”的规定。
+        if dstE != RNONE:
+            self.REG[dstE] = self.uint64(self.valE)
+        if dstM != RNONE:
+            self.REG[dstM] = self.uint64(self.valM)
 
     def update_pc(self):
         """
@@ -208,7 +365,14 @@ class Y86Simulator:
         - 其它默认情况：PC 顺序更新为下一条指令的地址 (valP)。
         """
         # TODO: 请在此处实现 PC 更新逻辑
-        pass
+        if self.icode == I_CALL:
+            self.PC = self.valC
+        elif self.icode == I_JMP and self.Cnd:
+            self.PC = self.valC
+        elif self.icode == I_RET:
+            self.PC = self.valM
+        else:
+            self.PC = self.valP
 
     # ---------------- JSON 序列化输出 ----------------
     def dump_state(self):
